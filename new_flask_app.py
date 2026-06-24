@@ -1,0 +1,620 @@
+from flask import Flask, render_template, request, jsonify
+import os
+import joblib
+import re
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem import WordNetLemmatizer
+import sys
+
+# Add src directory to path
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.join(BASE_DIR, "src"))
+
+# Import existing modules
+from symptom_matcher import DiseasePredictor
+from disease_info import DiseaseInfo
+
+# Initialize Flask app
+app = Flask(__name__, 
+           template_folder='../templates',
+           static_folder='../static')
+
+# Download NLTK data once
+try:
+    nltk.data.find('corpora/stopwords')
+    nltk.data.find('corpora/wordnet')
+except:
+    nltk.download('stopwords')
+    nltk.download('wordnet')
+    nltk.download('omw-1.4')
+
+# Load trained models
+try:
+    model = joblib.load(os.path.join(BASE_DIR, "models", "disease_model.pkl"))
+    vectorizer = joblib.load(os.path.join(BASE_DIR, "models", "vectorizer.pkl"))
+    print("Models loaded successfully")
+except Exception as e:
+    print(f"Error loading models: {e}")
+    model = None
+    vectorizer = None
+
+# Initialize predictors
+rule_predictor = DiseasePredictor()
+disease_info = DiseaseInfo()
+
+# Text preprocessing
+lemmatizer = WordNetLemmatizer()
+stop_words = set(stopwords.words('english'))
+
+def preprocess_text(text):
+    """Preprocess text for ML model"""
+    text = text.lower()
+    text = re.sub(r'[^a-zA-Z\s]', '', text)
+    tokens = [w for w in text.split() if w not in stop_words]
+    tokens = [lemmatizer.lemmatize(w) for w in tokens]
+    return ' '.join(tokens)
+
+@app.route('/')
+def index():
+    """Serve the new main HTML page"""
+    return render_template('new_index.html')
+
+@app.route('/predict', methods=['POST'])
+def predict():
+    """Handle disease prediction requests"""
+    try:
+        data = request.get_json()
+        
+        if not data:
+            return jsonify({'error': 'No data provided'}), 400
+        
+        # Extract symptoms
+        symptoms = data.get('symptoms', [])
+        text = data.get('text', '')
+        
+        # Combine all symptoms
+        combined_symptoms = ' '.join(symptoms)
+        if text:
+            combined_symptoms += ' ' + text
+        
+        if not combined_symptoms.strip():
+            return jsonify({'error': 'No symptoms provided'}), 400
+        
+        # Rule-based prediction
+        rule_pred, rule_score = rule_predictor.predict_disease(combined_symptoms)
+        
+        # ML prediction (if models are available)
+        ml_pred = "Unknown"
+        ml_conf = 0
+        
+        if model and vectorizer:
+            try:
+                vec = vectorizer.transform([preprocess_text(combined_symptoms)])
+                ml_pred = model.predict(vec)[0]
+                ml_conf = model.predict_proba(vec)[0].max() * 100
+            except Exception as e:
+                print(f"ML prediction error: {e}")
+        
+        # Choose best prediction
+        if rule_score >= 30:
+            final_pred = rule_pred
+            final_conf = rule_score
+            method = "Rule-Based Analysis"
+        else:
+            final_pred = ml_pred
+            final_conf = ml_conf
+            method = "Machine Learning"
+        
+        # Get disease information
+        disease_data = disease_info.get_disease_info(final_pred)
+        
+        # Generate precautions and medicines based on disease
+        precautions = generate_precautions(final_pred)
+        medicines = generate_medicines(final_pred)
+        
+        # Get alternative predictions (top 5)
+        alternative_predictions = get_alternative_predictions(combined_symptoms, final_pred, final_conf)
+        
+        # Debug print
+        print(f"Disease: {final_pred}")
+        print(f"Precautions count: {len(precautions)}")
+        print(f"Medicines count: {len(medicines)}")
+        print(f"Alternatives: {len(alternative_predictions)}")
+        
+        # Prepare response
+        response = {
+            'disease': final_pred,
+            'confidence': round(final_conf, 1),
+            'accuracy': round(final_conf, 1),  # Keep for compatibility
+            'description': disease_data.get('description', 'No description available'),
+            'key_symptoms': disease_data.get('symptoms', []),
+            'precautions': precautions,
+            'medicines': medicines,
+            'treatment_tips': medicines,  # Alternative name for medicines
+            'method': method,
+            'alternative_conditions': alternative_predictions,
+            'medical_disclaimer': 'This AI assistant provides guidance based on symptom analysis but is not a substitute for professional medical advice, diagnosis, or treatment. Always consult with a qualified healthcare provider for medical concerns.'
+        }
+        
+        return jsonify(response)
+        
+    except Exception as e:
+        print(f"Prediction error: {e}")
+        return jsonify({'error': 'An error occurred during prediction'}), 500
+
+def get_alternative_predictions(symptoms_text, primary_disease, primary_confidence):
+    """Get alternative disease predictions with confidence scores"""
+    alternatives = []
+    
+    # Common alternative conditions based on symptom patterns
+    symptom_disease_map = {
+        'fever': ['Flu', 'COVID-19', 'Common Cold', 'Pneumonia', 'Heat Exhaustion'],
+        'headache': ['Migraine', 'Tension Headache', 'Sinusitis', 'Hypertension', 'Meningitis'],
+        'chest pain': ['Heart Attack', 'Angina', 'Pneumonia', 'GERD', 'Anxiety'],
+        'cough': ['Common Cold', 'Flu', 'COVID-19', 'Bronchitis', 'Pneumonia'],
+        'nausea': ['Food Poisoning', 'Migraine', 'Gastroenteritis', 'Pregnancy', 'Anxiety'],
+        'fatigue': ['Anemia', 'Depression', 'Hypothyroidism', 'Chronic Fatigue Syndrome', 'Diabetes'],
+        'joint pain': ['Arthritis', 'Lupus', 'Fibromyalgia', 'Gout', 'Injury'],
+        'shortness of breath': ['Asthma', 'Heart Attack', 'Anxiety', 'Pneumonia', 'COVID-19'],
+        'skin rash': ['Allergies', 'Eczema', 'Psoriasis', 'Viral Infection', 'Drug Reaction'],
+        'muscle pain': ['Flu', 'Fibromyalgia', 'Overexertion', 'Vitamin Deficiency', 'Lyme Disease']
+    }
+    
+    symptoms_lower = symptoms_text.lower()
+    disease_scores = {}
+    
+    # Score diseases based on symptom matches
+    for symptom, diseases in symptom_disease_map.items():
+        if symptom in symptoms_lower:
+            for disease in diseases:
+                if disease != primary_disease:  # Don't include the primary disease
+                    if disease not in disease_scores:
+                        disease_scores[disease] = 0
+                    disease_scores[disease] += 1
+    
+    # Generate confidence scores for alternatives
+    max_score = max(disease_scores.values()) if disease_scores else 1
+    
+    for disease, score in disease_scores.items():
+        # Calculate confidence based on symptom matches and reduce from primary confidence
+        base_confidence = (score / max_score) * 50  # Max 50% for alternatives
+        final_confidence = max(10, base_confidence - (primary_confidence * 0.2))  # Reduce based on primary confidence
+        
+        alternatives.append({
+            'disease': disease,
+            'confidence': round(final_confidence, 1)
+        })
+    
+    # Sort by confidence and take top 5
+    alternatives.sort(key=lambda x: x['confidence'], reverse=True)
+    
+    return alternatives[:5]
+
+
+def generate_precautions(disease):
+    """Generate comprehensive precautions based on disease"""
+    precautions_map = {
+        'Common Cold': [
+            "Get plenty of rest and sleep",
+            "Stay hydrated by drinking plenty of fluids",
+            "Use saline nasal drops to relieve congestion",
+            "Gargle with warm salt water for sore throat",
+            "Use over-the-counter cold medications",
+            "Wash hands frequently to prevent spread",
+            "Avoid close contact with others",
+            "Use humidifier to ease congestion"
+        ],
+        'Flu': [
+            "Get plenty of rest and sleep",
+            "Stay home to avoid spreading the virus",
+            "Drink plenty of fluids to prevent dehydration",
+            "Take fever reducers like acetaminophen",
+            "Use antiviral medications if prescribed by doctor",
+            "Wash hands frequently with soap",
+            "Cover mouth and nose when coughing/sneezing",
+            "Avoid touching your face, especially eyes, nose, and mouth"
+        ],
+        'COVID-19': [
+            "Isolate yourself immediately",
+            "Get tested for COVID-19",
+            "Monitor oxygen levels regularly",
+            "Stay hydrated and rest",
+            "Seek medical attention if difficulty breathing",
+            "Inform close contacts for testing",
+            "Follow local health guidelines",
+            "Use fever-reducing medications if needed"
+        ],
+        'Migraine': [
+            "Rest in a quiet, dark room",
+            "Apply cold compress to head",
+            "Stay hydrated and avoid caffeine",
+            "Practice stress management techniques",
+            "Keep a headache diary to identify triggers",
+            "Avoid known triggers like certain foods",
+            "Take prescription medications as prescribed",
+            "Consider relaxation exercises like yoga"
+        ],
+        'Headache': [
+            "Rest in a quiet environment",
+            "Apply cold or warm compress to forehead",
+            "Stay hydrated throughout the day",
+            "Practice good posture",
+            "Take regular breaks from screens",
+            "Manage stress through relaxation",
+            "Take over-the-counter pain relievers",
+            "Ensure adequate sleep"
+        ],
+        'Fever': [
+            "Get plenty of rest",
+            "Stay hydrated by drinking lots of fluids",
+            "Take fever-reducing medications like acetaminophen",
+            "Use cool compresses on forehead",
+            "Monitor temperature regularly",
+            "Wear light clothing",
+            "Take lukewarm baths",
+            "Seek medical help if fever persists >3 days"
+        ],
+        'Pneumonia': [
+            "Get immediate medical attention",
+            "Take prescribed antibiotics exactly as directed",
+            "Get plenty of rest",
+            "Drink plenty of fluids",
+            "Use humidifier to ease breathing",
+            "Avoid smoking and alcohol",
+            "Monitor breathing and temperature",
+            "Follow up with doctor regularly"
+        ],
+        'Asthma': [
+            "Use inhaler as prescribed",
+            "Avoid asthma triggers (dust, pollen, smoke)",
+            "Keep rescue inhaler available",
+            "Monitor peak flow readings",
+            "Avoid cold air and exercise in cold",
+            "Keep home clean and dust-free",
+            "Use air purifiers if needed",
+            "Have an asthma action plan"
+        ],
+        'Diabetes': [
+            "Monitor blood sugar regularly",
+            "Take medications as prescribed",
+            "Follow diabetic diet plan",
+            "Exercise regularly",
+            "Check feet daily for sores",
+            "Stay hydrated",
+            "Attend regular medical check-ups",
+            "Carry glucose tablets for emergencies"
+        ],
+        'Hypertension': [
+            "Monitor blood pressure regularly",
+            "Take medications exactly as prescribed",
+            "Follow low-sodium diet",
+            "Exercise regularly (30 minutes daily)",
+            "Maintain healthy weight",
+            "Limit alcohol consumption",
+            "Quit smoking",
+            "Manage stress through relaxation"
+        ],
+        'Heart Attack': [
+            "Call emergency services immediately",
+            "Chew and swallow aspirin if available",
+            "Sit or lie down and rest",
+            "Loosen tight clothing",
+            "Stay calm and wait for medical help",
+            "Don't eat or drink anything",
+            "Take nitroglycerin if prescribed",
+            "Inform someone about your condition"
+        ],
+        'Stroke': [
+            "Call emergency services immediately (FAST protocol)",
+            "Note time symptoms started",
+            "Stay calm and don't eat or drink",
+            "Lie down with head slightly elevated",
+            "Loosen tight clothing",
+            "Don't take any medications",
+            "Stay with the person until help arrives",
+            "Follow medical treatment plan"
+        ],
+        'Arthritis': [
+            "Exercise regularly to maintain joint flexibility",
+            "Apply heat or cold to affected joints",
+            "Maintain healthy weight",
+            "Use assistive devices if needed",
+            "Take anti-inflammatory medications as prescribed",
+            "Avoid repetitive joint stress",
+            "Try physical therapy",
+            "Use joint protection techniques"
+        ],
+        'Depression': [
+            "Seek professional help from therapist/psychiatrist",
+            "Take medications exactly as prescribed",
+            "Exercise regularly (even light walking)",
+            "Maintain regular sleep schedule",
+            "Eat balanced meals regularly",
+            "Stay connected with friends and family",
+            "Practice stress management techniques",
+            "Avoid alcohol and recreational drugs"
+        ],
+        'Anxiety': [
+            "Practice deep breathing exercises",
+            "Try meditation or mindfulness",
+            "Exercise regularly to reduce tension",
+            "Limit caffeine and alcohol",
+            "Get adequate sleep",
+            "Talk to someone about your feelings",
+            "Consider therapy or counseling",
+            "Use grounding techniques during panic attacks"
+        ],
+        'Gastroenteritis': [
+            "Stay hydrated with clear fluids",
+            "Rest your digestive system",
+            "Start with bland foods (BRAT diet)",
+            "Avoid dairy, caffeine, and alcohol",
+            "Wash hands frequently",
+            "Use oral rehydration solutions",
+            "Gradually return to normal diet",
+            "Seek medical help if severe dehydration"
+        ],
+        'Food Poisoning': [
+            "Stay hydrated with clear fluids",
+            "Rest completely",
+            "Avoid solid foods initially",
+            "Gradually introduce bland foods",
+            "Report to local health authorities if severe",
+            "Practice food safety",
+            "Use oral rehydration solutions",
+            "Seek medical help if symptoms severe"
+        ],
+        'Ulcer': [
+            "Avoid spicy and acidic foods",
+            "Eat smaller, more frequent meals",
+            "Don't eat close to bedtime",
+            "Quit smoking",
+            "Limit alcohol consumption",
+            "Manage stress effectively",
+            "Take medications as prescribed",
+            "Avoid NSAIDs unless doctor-approved"
+        ]
+    }
+    
+    return precautions_map.get(disease, [
+        "Consult with a healthcare professional for proper diagnosis",
+        "Get adequate rest and sleep",
+        "Stay hydrated by drinking plenty of fluids",
+        "Monitor symptoms closely",
+        "Follow medical advice and treatment plan",
+        "Maintain a healthy lifestyle",
+        "Practice good hygiene",
+        "Seek immediate help for severe symptoms"
+    ])
+
+def generate_medicines(disease):
+    """Generate comprehensive medicine recommendations based on disease"""
+    medicines_map = {
+        'Common Cold': [
+            "Acetaminophen (Tylenol) - for fever and pain",
+            "Ibuprofen (Advil) - for pain and inflammation",
+            "Pseudoephedrine (Sudafed) - for nasal congestion",
+            "Diphenhydramine (Benadryl) - for runny nose and sneezing",
+            "Dextromethorphan (Robitussin) - for cough suppression",
+            "Guaifenesin (Mucinex) - for mucus thinning",
+            "Zinc lozenges - may reduce duration",
+            "Vitamin C supplements - immune support"
+        ],
+        'Flu': [
+            "Oseltamivir (Tamiflu) - antiviral medication",
+            "Zanamivir (Relenza) - inhaled antiviral",
+            "Acetaminophen (Tylenol) - for fever and body aches",
+            "Ibuprofen (Advil) - for pain and inflammation",
+            "Aspirin - for adults only (avoid in children)",
+            "Decongestants - for nasal congestion",
+            "Cough suppressants - for severe cough",
+            "Antiviral eye drops - if eye symptoms"
+        ],
+        'COVID-19': [
+            "Acetaminophen - for fever and pain",
+            "Ibuprofen - for body aches (if no contraindications)",
+            "Dextromethorphan - for cough",
+            "Paxlovid - antiviral (prescription only)",
+            "Remdesivir - for severe cases (hospital only)",
+            "Dexamethasone - for severe inflammation",
+            "Anticoagulants - for blood clot prevention",
+            "Monoclonal antibodies - for high-risk patients"
+        ],
+        'Migraine': [
+            "Sumatriptan (Imitrex) - triptan medication",
+            "Rizatriptan (Maxalt) - triptan medication",
+            "Eletriptan (Relpax) - triptan medication",
+            "Propranolol - for prevention",
+            "Topiramate - for prevention",
+            "Acetaminophen - for mild pain",
+            "NSAIDs - for moderate pain",
+            "Anti-nausea medications - for associated symptoms"
+        ],
+        'Headache': [
+            "Acetaminophen (Tylenol) - first-line treatment",
+            "Ibuprofen (Advil) - for tension headaches",
+            "Aspirin - for mild to moderate headaches",
+            "Naproxen (Aleve) - for longer-lasting relief",
+            "Caffeine - can enhance pain relief",
+            "Muscle relaxants - for tension headaches",
+            "Triptans - for severe headaches",
+            "Preventive medications - for chronic headaches"
+        ],
+        'Fever': [
+            "Acetaminophen (Tylenol) - first choice for fever",
+            "Ibuprofen (Advil) - for fever with inflammation",
+            "Aspirin - for adults (avoid in children)",
+            "Naproxen (Aleve) - for longer duration",
+            "Diclofenac (Voltaren) - for severe fever",
+            "Cooling patches - for comfort",
+            "Electrolyte solutions - for dehydration",
+            "Antibiotics - only if bacterial infection"
+        ],
+        'Pneumonia': [
+            "Amoxicillin - first-line antibiotic",
+            "Azithromycin - for atypical pneumonia",
+            "Doxycycline - alternative antibiotic",
+            "Levofloxacin - for resistant cases",
+            "Acetaminophen - for fever control",
+            "Cough suppressants - for severe cough",
+            "Expectorants - to help clear mucus",
+            "Oxygen therapy - for severe cases"
+        ],
+        'Asthma': [
+            "Albuterol (Proventil) - rescue inhaler",
+            "Levalbuterol (Xopenex) - rescue inhaler",
+            "Fluticasone - inhaled corticosteroid",
+            "Budesonide - maintenance inhaler",
+            "Montelukast (Singulair) - leukotriene modifier",
+            "Theophylline - for severe cases",
+            "Prednisone - oral steroid for flare-ups",
+            "Omalizumab - for allergic asthma"
+        ],
+        'Diabetes': [
+            "Metformin - first-line oral medication",
+            "Insulin - for type 1 or advanced type 2",
+            "Sulfonylureas - stimulate insulin production",
+            "DPP-4 inhibitors - help lower blood sugar",
+            "SGLT2 inhibitors - help remove sugar via urine",
+            "GLP-1 agonists - help insulin production",
+            "Blood pressure medications - for kidney protection",
+            "Statins - for cardiovascular risk reduction"
+        ],
+        'Hypertension': [
+            "Lisinopril - ACE inhibitor",
+            "Losartan - ARB medication",
+            "Amlodipine - calcium channel blocker",
+            "Hydrochlorothiazide - diuretic",
+            "Metoprolol - beta blocker",
+            "Atenolol - beta blocker",
+            "Aspirin - for cardiovascular protection",
+            "Statins - for cholesterol management"
+        ],
+        'Heart Attack': [
+            "Aspirin - immediate treatment",
+            "Nitroglycerin - for chest pain",
+            "Morphine - for pain relief",
+            "Beta blockers - to reduce heart workload",
+            "ACE inhibitors - to prevent remodeling",
+            "Statins - to lower cholesterol",
+            "Antiplatelet medications - to prevent clots",
+            "Anticoagulants - to prevent new clots"
+        ],
+        'Stroke': [
+            "tPA (tissue plasminogen activator) - clot buster",
+            "Aspirin - to prevent further clots",
+            "Clopidogrel - antiplatelet medication",
+            "Statins - for cholesterol management",
+            "Blood pressure medications - for control",
+            "Diabetes medications - if diabetic",
+            "Anticoagulants - for certain stroke types",
+            "Rehabilitation medications - for recovery"
+        ],
+        'Arthritis': [
+            "NSAIDs (Ibuprofen, Naproxen) - for pain and inflammation",
+            "Acetaminophen - for pain relief",
+            "DMARDs (Methotrexate) - for rheumatoid arthritis",
+            "Biologics - for severe rheumatoid arthritis",
+            "Corticosteroids - for inflammation control",
+            "Topical analgesics - for localized pain",
+            "Joint injections - for severe pain",
+            "Supplements (Glucosamine) - may help some patients"
+        ],
+        'Depression': [
+            "SSRIs (Fluoxetine, Sertraline) - first-line treatment",
+            "SNRIs (Venlafaxine, Duloxetine) - alternative treatment",
+            "Tricyclic antidepressants - for severe cases",
+            "MAO inhibitors - for treatment-resistant cases",
+            "Bupropion - for depression with fatigue",
+            "Mirtazapine - for depression with insomnia",
+            "Anxiolytics - for associated anxiety",
+            "Sleep aids - for associated insomnia"
+        ],
+        'Anxiety': [
+            "SSRIs - first-line long-term treatment",
+            "SNRIs - alternative long-term treatment",
+            "Benzodiazepines - for short-term relief",
+            "Buspirone - non-addictive option",
+            "Beta blockers - for physical symptoms",
+            "Hydroxyzine - for as-needed anxiety",
+            "Pregabalin - for generalized anxiety",
+            "Sleep medications - for associated insomnia"
+        ],
+        'Gastroenteritis': [
+            "Oral rehydration solutions - for dehydration",
+            "Anti-nausea medications (Ondansetron)",
+            "Anti-diarrheal medications (Loperamide)",
+            "Probiotics - to restore gut flora",
+            "Zinc supplements - to reduce duration",
+            "Antibiotics - only for bacterial cases",
+            "Electrolyte drinks - for mild dehydration",
+            "Bismuth subsalicylate - for symptom relief"
+        ],
+        'Food Poisoning': [
+            "Oral rehydration solutions - for dehydration",
+            "Anti-nausea medications - for severe nausea",
+            "Anti-diarrheal medications - for symptom control",
+            "Antibiotics - for certain bacterial infections",
+            "Probiotics - to restore gut health",
+            "Electrolyte supplements - for replacement",
+            "Zinc supplements - to aid recovery",
+            "Activated charcoal - for certain toxin types"
+        ],
+        'Ulcer': [
+            "Proton pump inhibitors (Omeprazole) - to reduce acid",
+            "H2 blockers (Ranitidine) - to reduce acid",
+            "Antacids - for immediate relief",
+            "Antibiotics - for H. pylori infection",
+            "Bismuth subsalicylate - for coating protection",
+            "Sucralfate - for ulcer protection",
+            "Misoprostol - to prevent NSAID ulcers",
+            "Prokinetics - to aid digestion"
+        ]
+    }
+    
+    return medicines_map.get(disease, [
+        "Consult with healthcare provider for proper medication",
+        "Over-the-counter pain relievers (acetaminophen, ibuprofen)",
+        "Prescription medications as needed",
+        "Fever reducers (acetaminophen, ibuprofen)",
+        "Anti-inflammatory drugs (NSAIDs)",
+        "Symptom-specific medications",
+        "Antibiotics if bacterial infection suspected",
+        "Supportive care medications"
+    ])
+
+@app.route('/health')
+def health_check():
+    """Health check endpoint"""
+    return jsonify({
+        'status': 'healthy',
+        'models_loaded': model is not None and vectorizer is not None,
+        'rule_predictor_ready': True,
+        'disease_info_ready': True
+    })
+
+# Error handlers
+@app.errorhandler(404)
+def not_found(error):
+    return jsonify({'error': 'Page not found'}), 404
+
+@app.errorhandler(500)
+def internal_error(error):
+    return jsonify({'error': 'Internal server error'}), 500
+
+# CORS support for development
+@app.after_request
+def after_request(response):
+    response.headers.add('Access-Control-Allow-Origin', '*')
+    response.headers.add('Access-Control-Allow-Headers', 'Content-Type,Authorization')
+    response.headers.add('Access-Control-Allow-Methods', 'GET,PUT,POST,DELETE,OPTIONS')
+    return response
+
+if __name__ == '__main__':
+    print("Starting AI Disease Predictor Flask Server...")
+    print(f"Models loaded: {model is not None and vectorizer is not None}")
+    print("Server running on http://localhost:5000")
+    
+    # Run in debug mode for development
+    app.run(debug=True, host='0.0.0.0', port=5000)
